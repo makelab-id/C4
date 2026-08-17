@@ -6,6 +6,8 @@ An Arduino-based "bomb defusal" prop for escape rooms, LARPs, or party games. A 
 16x2 I2C LCD drive a countdown timer that the player must disarm before it reaches zero, using one
 of three configurable disarm modes. All settings persist across power loss via EEPROM.
 
+Full **[User Manual & Documentation](docs/USER_MANUAL.md)** ([PDF](docs/USER_MANUAL.pdf)) covers wiring, operation, and the complete Configuration Mode field reference.
+
 ## Features
 
 - **Three disarm modes**, selectable in Config mode:
