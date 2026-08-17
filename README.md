@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="Make Lab Indonesia logo" width="300">
+
 # C4 — Keypad Bomb-Defusal Prop
 
 An Arduino-based "bomb defusal" prop for escape rooms, LARPs, or party games. A 4x4 keypad and
@@ -86,4 +88,4 @@ edit, `0` discards. From the Config intro screen, holding `D` opens a factory-re
 
 ## License
 
-No license has been applied to this project — all rights reserved by the author.
+Copyright © Make Lab Indonesia. All rights reserved.
