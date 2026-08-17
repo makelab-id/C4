@@ -11,19 +11,21 @@
 #define MAX_PIN_LEN 8
 #define LCD_COLS 16
 #define LCD_ROWS 2
-#define LED_BLINK_CYCLE_MAX_MS 5000  // ms between blinks, right after arming (slow)
-#define LED_BLINK_CYCLE_MIN_MS 200   // ms between blinks, right before zero (fast/solid)
-#define LED_BLINK_ON_MS 200          // how long the LED/buzzer stay on within each cycle
+#define BLINK_CYCLE_MAX_MS 5000      // default ms between blinks, right after arming (slow)
+#define BLINK_CYCLE_MIN_MS 200       // default ms between blinks, right before zero (fast/solid)
+#define BLINK_ON_MS 200              // default how long the LED/buzzer stay on within each cycle
 #define BUZZER_PIN 11
 #define LED2_PIN 10                  // second LED, wired in parallel with LED_BUILTIN
-#define EXPLOSION_BUZZER_MS 5000
 #define CONFIG_HOLD_MS 3000          // how long 'C' must be held on PIN_ENTRY to enter config mode
-#define CONFIG_FIELD_COUNT 8
+#define BOOT_SPLASH_MS 1800          // how long the MakeLab logo splash shows after power-on
+#define CONFIG_FIELD_COUNT 12
 #define EEPROM_ADDR 0
-#define EEPROM_MAGIC 0xC7            // bump this if ConfigData's layout/field meaning ever changes
+#define EEPROM_MAGIC 0xC8            // bump this if ConfigData's layout/field meaning ever changes
                                       // (0xC5: allowOverride became a 4-value OverrideMode, was 0/1 before)
                                       // (0xC6: notifyMode became a 4-value NONE/LED/BUZZER/ALL, was LED/BUZZER/BOTH before)
                                       // (0xC7: defaultTimerS became long (HH:MM:SS), was int (MM:SS) before)
+                                      // (0xC8: added explosionS + blinkCycleMaxMs/blinkCycleMinMs/blinkOnMs as
+                                      //  configurable fields; were EXPLOSION_BUZZER_MS/LED_BLINK_* constants before)
 
 enum GameState : byte {
   PIN_ENTRY  = 0,
@@ -70,6 +72,10 @@ struct ConfigData {
   byte defaultEqCount;
   long defaultTimerS;
   byte allowOverride;                // OverrideMode: which of PIN/EQ/PressDur and Timer the player may retype each round
+  byte explosionS;                   // seconds the buzzer/LEDs stay on after the bomb explodes
+  unsigned int blinkCycleMaxMs;      // ms between blinks, right after arming (slow)
+  unsigned int blinkCycleMinMs;      // ms between blinks, right before zero (fast/solid)
+  unsigned int blinkOnMs;            // how long the LED/buzzer stay on within each blink cycle
 };
 ConfigData cfg;
 
@@ -105,7 +111,7 @@ unsigned long lastTickMillis = 0;
 
 bool ledState = false;
 unsigned long ledCycleStartMillis = 0;
-unsigned long blinkCycleMs = LED_BLINK_CYCLE_MAX_MS;  // cached by updateBlinkCycleMs(); tickLedBlink() runs every loop() so this avoids a 32-bit divide on every pass
+unsigned long blinkCycleMs = BLINK_CYCLE_MAX_MS;  // cached by updateBlinkCycleMs(); tickLedBlink() runs every loop() so this avoids a 32-bit divide on every pass
 
 bool explosionBuzzerActive = false;
 unsigned long explosionBuzzerStartMillis = 0;
@@ -133,7 +139,11 @@ enum ConfigField : byte {
   FIELD_DEFAULT_PRESS_S  = 4,
   FIELD_DEFAULT_EQ_COUNT = 5,
   FIELD_DEFAULT_TIMER_S  = 6,
-  FIELD_ALLOW_OVERRIDE   = 7
+  FIELD_ALLOW_OVERRIDE   = 7,
+  FIELD_EXPLOSION_S      = 8,
+  FIELD_BLINK_MAX_MS     = 9,
+  FIELD_BLINK_MIN_MS     = 10,
+  FIELD_BLINK_ON_MS      = 11
 };
 byte configPhase = CONFIG_INTRO;
 byte configFieldIndex = 0;
@@ -146,6 +156,10 @@ int  pendingDefaultPressS  = 3;
 byte pendingDefaultEqCount = 1;
 long pendingDefaultTimerS  = 0;
 byte pendingAllowOverride  = OVERRIDE_ALL;
+byte pendingExplosionS         = 5;
+unsigned int pendingBlinkCycleMaxMs = BLINK_CYCLE_MAX_MS;
+unsigned int pendingBlinkCycleMinMs = BLINK_CYCLE_MIN_MS;
+unsigned int pendingBlinkOnMs       = BLINK_ON_MS;
 
 void setup() {
   //Init Serial USB
@@ -155,6 +169,7 @@ void setup() {
   //Init LCD
   lcd.init();
   lcd.backlight();
+  drawBootSplashScreen();
 
   //Init alert outputs
   pinMode(LED_BUILTIN, OUTPUT);
@@ -214,6 +229,10 @@ void seedDefaultConfig() {
   cfg.defaultEqCount = 1;
   cfg.defaultTimerS = 0;
   cfg.allowOverride = OVERRIDE_ALL;
+  cfg.explosionS = 5;
+  cfg.blinkCycleMaxMs = BLINK_CYCLE_MAX_MS;
+  cfg.blinkCycleMinMs = BLINK_CYCLE_MIN_MS;
+  cfg.blinkOnMs = BLINK_ON_MS;
   EEPROM.put(EEPROM_ADDR, cfg);
 }
 
@@ -232,6 +251,10 @@ void saveConfig() {
   cfg.defaultEqCount = pendingDefaultEqCount;
   cfg.defaultTimerS  = pendingDefaultTimerS;
   cfg.allowOverride  = pendingAllowOverride;
+  cfg.explosionS       = pendingExplosionS;
+  cfg.blinkCycleMaxMs  = pendingBlinkCycleMaxMs;
+  cfg.blinkCycleMinMs  = pendingBlinkCycleMinMs;
+  cfg.blinkOnMs        = pendingBlinkOnMs;
   cfg.magic = EEPROM_MAGIC;
   EEPROM.put(EEPROM_ADDR, cfg);
 }
@@ -252,15 +275,15 @@ void setAlertOutputs(bool on) {
 // unchanged between ticks.
 void updateBlinkCycleMs() {
   if (armedTotalSeconds <= 0) {
-    blinkCycleMs = (unsigned long)LED_BLINK_CYCLE_MAX_MS;
+    blinkCycleMs = (unsigned long)cfg.blinkCycleMaxMs;
     return;
   }
   long remaining = countdown;
   if (remaining < 0) remaining = 0;
   if (remaining > armedTotalSeconds) remaining = armedTotalSeconds;
   // remaining == armedTotalSeconds (just armed) -> MAX cycle (slow); remaining == 0 (about to explode) -> MIN cycle (fast)
-  long span = LED_BLINK_CYCLE_MAX_MS - LED_BLINK_CYCLE_MIN_MS;
-  blinkCycleMs = (unsigned long)(LED_BLINK_CYCLE_MIN_MS + span * remaining / armedTotalSeconds);
+  long span = (long)cfg.blinkCycleMaxMs - (long)cfg.blinkCycleMinMs;
+  blinkCycleMs = (unsigned long)((long)cfg.blinkCycleMinMs + span * remaining / armedTotalSeconds);
 }
 
 void tickLedBlink() {
@@ -270,7 +293,7 @@ void tickLedBlink() {
     ledCycleStartMillis += blinkCycleMs;
     elapsed = now - ledCycleStartMillis;
   }
-  bool shouldBeOn = elapsed < LED_BLINK_ON_MS;
+  bool shouldBeOn = elapsed < cfg.blinkOnMs;
   if (shouldBeOn != ledState) {
     ledState = shouldBeOn;
     setAlertOutputs(ledState);
@@ -278,7 +301,7 @@ void tickLedBlink() {
 }
 
 void tickExplosionBuzzer() {
-  if (millis() - explosionBuzzerStartMillis >= EXPLOSION_BUZZER_MS) {
+  if (millis() - explosionBuzzerStartMillis >= (unsigned long)cfg.explosionS * 1000UL) {
     setAlertOutputs(false);
     explosionBuzzerActive = false;
   }
@@ -451,6 +474,10 @@ void handleConfigKey(char key) {
     case FIELD_DEFAULT_PIN:  // Default PIN
     case FIELD_DEFAULT_PRESS_S:  // Default press duration (s)
     case FIELD_DEFAULT_EQ_COUNT:  // Default EQ count
+    case FIELD_EXPLOSION_S:  // Explosion buzzer duration (s)
+    case FIELD_BLINK_MAX_MS:  // Blink cycle, slow/just-armed (ms)
+    case FIELD_BLINK_MIN_MS:  // Blink cycle, fast/about-to-explode (ms)
+    case FIELD_BLINK_ON_MS:  // Blink on-time within each cycle (ms)
       if (key >= '0' && key <= '9') {
         if (!configFieldTouched) {  // first keystroke replaces the pre-filled value instead of appending to it
           configFieldTouched = true;
@@ -494,6 +521,22 @@ void loadCurrentConfigFieldBuffer() {
       sprintf(pinBuffer, "%d", pendingDefaultEqCount);
       pinLen = strlen(pinBuffer);
       break;
+    case FIELD_EXPLOSION_S:
+      sprintf(pinBuffer, "%d", pendingExplosionS);
+      pinLen = strlen(pinBuffer);
+      break;
+    case FIELD_BLINK_MAX_MS:
+      sprintf(pinBuffer, "%u", pendingBlinkCycleMaxMs);
+      pinLen = strlen(pinBuffer);
+      break;
+    case FIELD_BLINK_MIN_MS:
+      sprintf(pinBuffer, "%u", pendingBlinkCycleMinMs);
+      pinLen = strlen(pinBuffer);
+      break;
+    case FIELD_BLINK_ON_MS:
+      sprintf(pinBuffer, "%u", pendingBlinkOnMs);
+      pinLen = strlen(pinBuffer);
+      break;
     case FIELD_DEFAULT_TIMER_S: {
       int hh = pendingDefaultTimerS / 3600;
       int mm = (pendingDefaultTimerS % 3600) / 60;
@@ -528,6 +571,18 @@ void commitCurrentConfigField() {
       break;
     case FIELD_DEFAULT_TIMER_S:
       if (timeDigitCount > 0) pendingDefaultTimerS = computeCountdownFromTimeDigits();
+      break;
+    case FIELD_EXPLOSION_S:
+      if (pinLen > 0) pendingExplosionS = (byte)parseClampedLong(pinBuffer, 0, 60);
+      break;
+    case FIELD_BLINK_MAX_MS:
+      if (pinLen > 0) pendingBlinkCycleMaxMs = (unsigned int)parseClampedLong(pinBuffer, 100, 60000);
+      break;
+    case FIELD_BLINK_MIN_MS:
+      if (pinLen > 0) pendingBlinkCycleMinMs = (unsigned int)parseClampedLong(pinBuffer, 50, 60000);
+      break;
+    case FIELD_BLINK_ON_MS:
+      if (pinLen > 0) pendingBlinkOnMs = (unsigned int)parseClampedLong(pinBuffer, 50, 60000);
       break;
     default:
       break;  // enum fields (FIELD_MODE, FIELD_NOTIFY, FIELD_ALLOW_OVERRIDE) commit immediately on digit press
@@ -817,6 +872,10 @@ void enterConfigState() {
   pendingDefaultEqCount = cfg.defaultEqCount;
   pendingDefaultTimerS  = cfg.defaultTimerS;
   pendingAllowOverride  = cfg.allowOverride;
+  pendingExplosionS       = cfg.explosionS;
+  pendingBlinkCycleMaxMs  = cfg.blinkCycleMaxMs;
+  pendingBlinkCycleMinMs  = cfg.blinkCycleMinMs;
+  pendingBlinkOnMs        = cfg.blinkOnMs;
   configPhase = CONFIG_INTRO;
   drawConfigIntroScreen();
 }
@@ -924,6 +983,13 @@ void printPadded(byte col, byte row, const char *text, byte width) {
   }
 }
 
+void drawBootSplashScreen() {
+  lcd.clear();
+  lcd.setCursor(3, 0);  // (LCD_COLS - strlen("MakeLab Id")) / 2, centers the text
+  lcd.print(F("MakeLab Id"));
+  delay(BOOT_SPLASH_MS);
+}
+
 void drawPinEntryScreen() {
   lcd.clear();
   lcd.setCursor(0, 0);
@@ -1025,6 +1091,10 @@ void drawConfigFieldScreen() {
     case FIELD_DEFAULT_EQ_COUNT: lcd.print(F("Def EQ Cnt"));       break;
     case FIELD_DEFAULT_TIMER_S: lcd.print(F("Def Timer"));        break;
     case FIELD_ALLOW_OVERRIDE: lcd.print(F("Allow Ovrd(1-4)"));  break;
+    case FIELD_EXPLOSION_S: lcd.print(F("Explosion Dur(s)")); break;
+    case FIELD_BLINK_MAX_MS: lcd.print(F("Blink Slow(ms)")); break;
+    case FIELD_BLINK_MIN_MS: lcd.print(F("Blink Fast(ms)")); break;
+    case FIELD_BLINK_ON_MS: lcd.print(F("Blink On(ms)")); break;
   }
   updateConfigFieldValueField();
 }
